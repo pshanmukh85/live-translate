@@ -1,0 +1,183 @@
+package com.example.livetranslate.overlay
+
+import android.content.Context
+import android.content.Intent
+import android.graphics.PixelFormat
+import android.os.Build
+import android.view.Gravity
+import android.view.WindowManager
+import androidx.compose.foundation.background
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.offset
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.collectAsState
+import androidx.compose.runtime.getValue
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.ComposeView
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.unit.IntOffset
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleOwner
+import androidx.lifecycle.LifecycleRegistry
+import androidx.lifecycle.setViewTreeLifecycleOwner
+import androidx.savedstate.SavedStateRegistry
+import androidx.savedstate.SavedStateRegistryController
+import androidx.savedstate.SavedStateRegistryOwner
+import androidx.savedstate.setViewTreeSavedStateRegistryOwner
+import com.example.livetranslate.MainActivity
+import com.example.livetranslate.core.TranslatedBlock
+import com.example.livetranslate.core.TranslationSessionController
+import kotlin.math.roundToInt
+
+class OverlayLifecycleOwner : LifecycleOwner, SavedStateRegistryOwner {
+    private val lifecycleRegistry = LifecycleRegistry(this)
+    private val savedStateController = SavedStateRegistryController.create(this)
+
+    override val lifecycle: Lifecycle get() = lifecycleRegistry
+    override val savedStateRegistry: SavedStateRegistry
+        get() = savedStateController.savedStateRegistry
+
+    fun onCreate() {
+        savedStateController.performRestore(null)
+        lifecycleRegistry.handleLifecycleEvent(Lifecycle.Event.ON_CREATE)
+        lifecycleRegistry.handleLifecycleEvent(Lifecycle.Event.ON_START)
+        lifecycleRegistry.handleLifecycleEvent(Lifecycle.Event.ON_RESUME)
+    }
+
+    fun onDestroy() {
+        lifecycleRegistry.handleLifecycleEvent(Lifecycle.Event.ON_PAUSE)
+        lifecycleRegistry.handleLifecycleEvent(Lifecycle.Event.ON_STOP)
+        lifecycleRegistry.handleLifecycleEvent(Lifecycle.Event.ON_DESTROY)
+    }
+}
+
+class OverlayWindowManager(
+    private val context: Context,
+    private val sessionController: TranslationSessionController
+) {
+    private val windowManager = context.getSystemService(Context.WINDOW_SERVICE) as WindowManager
+    private val lifecycleOwner = OverlayLifecycleOwner()
+
+    private var canvasView: ComposeView? = null
+    private var bubbleView: ComposeView? = null
+    private lateinit var bubbleParams: WindowManager.LayoutParams
+
+    fun show(onCloseOverlay: () -> Unit) {
+        lifecycleOwner.onCreate()
+        attachTranslationCanvas()
+        attachFloatingBubble(onCloseOverlay)
+    }
+
+    fun dismiss() {
+        canvasView?.let { runCatching { windowManager.removeView(it) } }
+        bubbleView?.let { runCatching { windowManager.removeView(it) } }
+        canvasView = null
+        bubbleView = null
+        lifecycleOwner.onDestroy()
+    }
+
+    private fun attachTranslationCanvas() {
+        val params = WindowManager.LayoutParams(
+            WindowManager.LayoutParams.MATCH_PARENT,
+            WindowManager.LayoutParams.MATCH_PARENT,
+            WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
+            WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
+                WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE or
+                WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN or
+                WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS,
+            PixelFormat.TRANSLUCENT
+        ).apply {
+            gravity = Gravity.TOP or Gravity.START
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                layoutInDisplayCutoutMode =
+                    WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES
+            }
+        }
+
+        canvasView = createComposeView {
+            val blocks by sessionController.translatedBlocks.collectAsState()
+            TranslationCanvasOverlay(blocks = blocks)
+        }
+        windowManager.addView(canvasView, params)
+    }
+
+    private fun attachFloatingBubble(onCloseOverlay: () -> Unit) {
+        val (savedX, savedY) = sessionController.bubblePosition.value
+        bubbleParams = WindowManager.LayoutParams(
+            WindowManager.LayoutParams.WRAP_CONTENT,
+            WindowManager.LayoutParams.WRAP_CONTENT,
+            WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
+            WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE,
+            PixelFormat.TRANSLUCENT
+        ).apply {
+            gravity = Gravity.TOP or Gravity.START
+            x = savedX
+            y = savedY
+        }
+
+        bubbleView = createComposeView {
+            FloatingQuickSettingsBubble(
+                sessionController = sessionController,
+                onDrag = { dx, dy ->
+                    bubbleParams.x += dx.roundToInt()
+                    bubbleParams.y += dy.roundToInt()
+                    bubbleView?.let { windowManager.updateViewLayout(it, bubbleParams) }
+                },
+                onDragEnd = {
+                    sessionController.saveBubblePosition(bubbleParams.x, bubbleParams.y)
+                },
+                onRequestOcrPermission = {
+                    val intent = Intent(context, MainActivity::class.java).apply {
+                        addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                    }
+                    context.startActivity(intent)
+                },
+                onCloseOverlay = onCloseOverlay
+            )
+        }
+        windowManager.addView(bubbleView, bubbleParams)
+    }
+
+    private fun createComposeView(content: @Composable () -> Unit): ComposeView {
+        return ComposeView(context).apply {
+            setViewTreeLifecycleOwner(lifecycleOwner)
+            setViewTreeSavedStateRegistryOwner(lifecycleOwner)
+            setContent(content)
+        }
+    }
+}
+
+@Composable
+private fun TranslationCanvasOverlay(blocks: List<TranslatedBlock>) {
+    val density = LocalDensity.current
+    Box(modifier = Modifier.fillMaxSize()) {
+        blocks.forEach { block ->
+            val widthDp = with(density) { block.bounds.width.toDp() }
+            val heightDp = with(density) { block.bounds.height.toDp() }
+
+            Box(
+                modifier = Modifier
+                    .offset { IntOffset(block.bounds.left, block.bounds.top) }
+                    .size(width = widthDp, height = heightDp)
+                    .clip(RoundedCornerShape(4.dp))
+                    .background(Color(block.backgroundColor))
+                    .padding(horizontal = 3.dp, vertical = 1.dp)
+            ) {
+                AutoSizingOverlayText(
+                    text = block.translatedText,
+                    color = Color(block.textColor),
+                    minFontSize = 8.sp,
+                    maxFontSize = 22.sp
+                )
+            }
+        }
+    }
+}
