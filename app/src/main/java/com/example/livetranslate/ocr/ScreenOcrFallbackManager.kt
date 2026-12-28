@@ -20,16 +20,20 @@ import com.example.livetranslate.core.ExtractedNode
 import com.google.mlkit.vision.common.InputImage
 import com.google.mlkit.vision.text.TextRecognition
 import com.google.mlkit.vision.text.latin.TextRecognizerOptions
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.tasks.await
+import kotlinx.coroutines.withTimeoutOrNull
 import java.util.concurrent.atomic.AtomicBoolean
 
 class ScreenOcrFallbackManager(
     private val context: Context,
+    private val setOverlayVisible: suspend (Boolean) -> Unit,
     private val onNodesExtracted: suspend (List<ExtractedNode>, Bitmap) -> Unit,
     private val onSessionStopped: () -> Unit
 ) {
@@ -41,10 +45,10 @@ class ScreenOcrFallbackManager(
     private var imageReader: ImageReader? = null
     private var captureThread: HandlerThread? = null
 
-    private val isProcessing = AtomicBoolean(false)
-    private var lastFrameTimestampMs = 0L
-    private var lastFrameHash = 0
-    private val minFrameIntervalMs = 650L
+    private val isScanning = AtomicBoolean(false)
+    @Volatile private var pendingFrameDeferred: CompletableDeferred<Bitmap?>? = null
+    private var captureWidth = 0
+    private var captureHeight = 0
 
     fun start(resultCode: Int, data: Intent) {
         stop()
@@ -55,14 +59,16 @@ class ScreenOcrFallbackManager(
         mediaProjection = projection
 
         val windowManager = context.getSystemService(Context.WINDOW_SERVICE) as WindowManager
-        val (width, height) = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
             val bounds = windowManager.currentWindowMetrics.bounds
-            bounds.width() to bounds.height()
+            captureWidth = bounds.width()
+            captureHeight = bounds.height()
         } else {
             val metrics = DisplayMetrics()
             @Suppress("DEPRECATION")
             windowManager.defaultDisplay.getRealMetrics(metrics)
-            metrics.widthPixels to metrics.heightPixels
+            captureWidth = metrics.widthPixels
+            captureHeight = metrics.heightPixels
         }
         val densityDpi = context.resources.displayMetrics.densityDpi
 
@@ -76,17 +82,31 @@ class ScreenOcrFallbackManager(
             }
         }, handler)
 
-        imageReader = ImageReader.newInstance(width, height, PixelFormat.RGBA_8888, 2).apply {
+        imageReader = ImageReader.newInstance(captureWidth, captureHeight, PixelFormat.RGBA_8888, 2).apply {
             setOnImageAvailableListener({ reader ->
                 val image = reader.acquireLatestImage() ?: return@setOnImageAvailableListener
-                handleCapturedImage(image, width, height)
+                val deferred = pendingFrameDeferred
+                if (deferred == null || deferred.isCompleted) {
+                    // Do NOT run continuous OCR: drop unrequested frames immediately
+                    image.close()
+                    return@setOnImageAvailableListener
+                }
+                val bitmap = try {
+                    imageToBitmap(image, captureWidth, captureHeight)
+                } catch (_: Exception) {
+                    null
+                } finally {
+                    image.close()
+                }
+                pendingFrameDeferred = null
+                deferred.complete(bitmap)
             }, handler)
         }
 
         virtualDisplay = projection.createVirtualDisplay(
             "LiveTranslateOcrDisplay",
-            width,
-            height,
+            captureWidth,
+            captureHeight,
             densityDpi,
             DisplayManager.VIRTUAL_DISPLAY_FLAG_AUTO_MIRROR,
             imageReader!!.surface,
@@ -95,26 +115,32 @@ class ScreenOcrFallbackManager(
         )
     }
 
-    private fun handleCapturedImage(image: Image, width: Int, height: Int) {
-        val now = System.currentTimeMillis()
-        if (now - lastFrameTimestampMs < minFrameIntervalMs || !isProcessing.compareAndSet(false, true)) {
-            image.close()
-            return
-        }
-        lastFrameTimestampMs = now
-
-        val bitmap = try {
-            imageToBitmap(image, width, height)
-        } finally {
-            image.close()
-        }
+    /**
+     * Captures ONE clean frame by temporarily hiding the overlay canvas, waiting ~70ms
+     * for the next display frame, capturing, and immediately restoring visibility.
+     */
+    fun triggerCleanScan() {
+        if (mediaProjection == null || !isScanning.compareAndSet(false, true)) return
 
         scope.launch {
+            var cleanBitmap: Bitmap? = null
             try {
-                val frameHash = computeQuickFrameHash(bitmap)
-                if (frameHash == lastFrameHash) return@launch
-                lastFrameHash = frameHash
+                // 1. Hide overlay canvas so MediaProjection captures clean underlying app pixels
+                setOverlayVisible(false)
+                delay(70L)
 
+                // 2. Arm a single-frame capture with a safety timeout
+                val frameRequest = CompletableDeferred<Bitmap?>()
+                pendingFrameDeferred = frameRequest
+                cleanBitmap = withTimeoutOrNull(450L) { frameRequest.await() }
+                pendingFrameDeferred = null
+            } finally {
+                // 3. Always restore overlay visibility immediately after capture
+                setOverlayVisible(true)
+            }
+
+            try {
+                val bitmap = cleanBitmap ?: return@launch
                 val inputImage = InputImage.fromBitmap(bitmap, 0)
                 val visionText = textRecognizer.process(inputImage).await()
 
@@ -132,8 +158,8 @@ class ScreenOcrFallbackManager(
                 }
                 onNodesExtracted(nodes, bitmap)
             } finally {
-                bitmap.recycle()
-                isProcessing.set(false)
+                cleanBitmap?.recycle()
+                isScanning.set(false)
             }
         }
     }
@@ -161,19 +187,9 @@ class ScreenOcrFallbackManager(
         }
     }
 
-    private fun computeQuickFrameHash(bitmap: Bitmap): Int {
-        var hash = 17
-        val stepX = (bitmap.width / 16).coerceAtLeast(1)
-        val stepY = (bitmap.height / 16).coerceAtLeast(1)
-        for (y in 0 until bitmap.height step stepY) {
-            for (x in 0 until bitmap.width step stepX) {
-                hash = 31 * hash + bitmap.getPixel(x, y)
-            }
-        }
-        return hash
-    }
-
     fun stop() {
+        pendingFrameDeferred?.cancel()
+        pendingFrameDeferred = null
         virtualDisplay?.release()
         virtualDisplay = null
         imageReader?.close()
@@ -182,7 +198,6 @@ class ScreenOcrFallbackManager(
         mediaProjection = null
         captureThread?.quitSafely()
         captureThread = null
-        lastFrameHash = 0
     }
 
     fun destroy() {
