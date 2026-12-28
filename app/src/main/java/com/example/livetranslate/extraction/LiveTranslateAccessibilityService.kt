@@ -1,17 +1,13 @@
 package com.example.livetranslate.extraction
 
 import android.accessibilityservice.AccessibilityService
-import android.graphics.Bitmap
 import android.graphics.Rect
-import android.os.Build
-import android.view.Display
 import android.view.accessibility.AccessibilityEvent
 import android.view.accessibility.AccessibilityNodeInfo
 import com.example.livetranslate.android.toTextBounds
 import com.example.livetranslate.core.BoundingBoxParagraphMerger
 import com.example.livetranslate.core.ExtractedNode
 import com.example.livetranslate.core.TranslationSessionController
-import com.example.livetranslate.overlay.BoundingBoxColorSampler
 import com.example.livetranslate.translation.TranslationManager
 import dagger.hilt.android.AndroidEntryPoint
 import kotlinx.coroutines.CoroutineScope
@@ -21,10 +17,7 @@ import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
-import kotlinx.coroutines.suspendCancellableCoroutine
-import java.util.concurrent.Executors
 import javax.inject.Inject
-import kotlin.coroutines.resume
 
 @AndroidEntryPoint
 class LiveTranslateAccessibilityService : AccessibilityService() {
@@ -33,40 +26,90 @@ class LiveTranslateAccessibilityService : AccessibilityService() {
     @Inject lateinit var translationManager: TranslationManager
 
     private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
-    private val screenshotExecutor = Executors.newSingleThreadExecutor()
     private var debounceJob: Job? = null
-    private var lastScreenshotMs = 0L
+
+    companion object {
+        private const val SYSTEM_UI_PACKAGE = "com.android.systemui"
+        private const val MIN_BOX_WIDTH_PX = 24
+        private const val MIN_BOX_HEIGHT_PX = 18
+    }
 
     override fun onAccessibilityEvent(event: AccessibilityEvent?) {
-        if (event == null || !sessionController.isActive.value) return
-        if (sessionController.isOcrFallbackEnabled.value) return
-
+        if (event == null) return
         val pkg = event.packageName?.toString() ?: return
-        if (pkg == packageName || pkg in sessionController.excludedPackages.value) {
-            sessionController.clearOverlays()
+
+        // Always track foreground app (ignoring SystemUI/self for foreground state)
+        if (event.eventType == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED) {
+            sessionController.updateForegroundPackage(pkg)
+        }
+
+        // CRITICAL: Never translate our own app, SystemUI (status bar/notifications), or excluded apps
+        if (pkg == applicationContext.packageName ||
+            pkg == SYSTEM_UI_PACKAGE ||
+            pkg in sessionController.excludedPackages.value
+        ) {
+            if (event.eventType == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED) {
+                debounceJob?.cancel()
+                sessionController.clearOverlays()
+            }
             return
         }
 
+        if (!sessionController.isActive.value) return
+
+        // If OCR fallback mode is active, use Accessibility scroll/window events ONLY as a 650ms debounce trigger
+        if (sessionController.isOcrFallbackEnabled.value) {
+            if (event.eventType == AccessibilityEvent.TYPE_VIEW_SCROLLED ||
+                event.eventType == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED
+            ) {
+                sessionController.clearOverlays()
+                scheduleDebouncedOcrTrigger(debounceMs = 650L)
+            }
+            return
+        }
+
+        // Primary Mode: Native Accessibility extraction (WhatsApp, browsers, social apps, etc.)
         when (event.eventType) {
             AccessibilityEvent.TYPE_VIEW_SCROLLED,
             AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED -> {
                 sessionController.clearOverlays()
-                scheduleExtraction(debounceMs = 200L)
+                scheduleAccessibilityExtraction(debounceMs = 250L)
             }
             AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED -> {
-                scheduleExtraction(debounceMs = 250L)
+                scheduleAccessibilityExtraction(debounceMs = 350L)
             }
         }
     }
 
-    private fun scheduleExtraction(debounceMs: Long) {
+    private fun scheduleDebouncedOcrTrigger(debounceMs: Long) {
+        debounceJob?.cancel()
+        debounceJob = serviceScope.launch {
+            delay(debounceMs)
+            sessionController.requestOcrScan()
+        }
+    }
+
+    private fun scheduleAccessibilityExtraction(debounceMs: Long) {
         debounceJob?.cancel()
         debounceJob = serviceScope.launch {
             delay(debounceMs)
             val root = rootInActiveWindow ?: return@launch
+
+            // Double-check root window package before traversing
+            val rootPkg = root.packageName?.toString()
+            if (rootPkg == applicationContext.packageName ||
+                rootPkg == SYSTEM_UI_PACKAGE ||
+                rootPkg in sessionController.excludedPackages.value
+            ) {
+                return@launch
+            }
+
+            val screenWidth = resources.displayMetrics.widthPixels
+            val screenHeight = resources.displayMetrics.heightPixels
             val extracted = mutableListOf<ExtractedNode>()
+
             try {
-                traverseNodeTree(root, extracted)
+                traverseLeafNodes(root, extracted, screenWidth, screenHeight)
             } finally {
                 @Suppress("DEPRECATION")
                 root.recycle()
@@ -78,84 +121,48 @@ class LiveTranslateAccessibilityService : AccessibilityService() {
             val translated = translationManager.translateNodes(
                 nodes = mergedNodes,
                 sourceLang = sessionController.sourceLang.value,
-                targetLang = sessionController.targetLang.value
+                targetLang = sessionController.targetLang.value,
+                onDownloadStateChanged = { sessionController.setDownloadingModel(it) }
             )
 
-            val screenshot = captureAccessibilityScreenshot()
-            val enriched = if (screenshot != null) {
-                try {
-                    translated.map { block ->
-                        val colors = BoundingBoxColorSampler.sample(screenshot, block.bounds)
-                        block.copy(
-                            backgroundColor = colors.backgroundColor,
-                            textColor = colors.textColor
-                        )
-                    }
-                } finally {
-                    screenshot.recycle()
-                }
-            } else {
-                translated
-            }
-
-            sessionController.updateTranslatedBlocks(enriched)
+            sessionController.updateTranslatedBlocks(translated)
         }
     }
 
-    private fun traverseNodeTree(
+    private fun traverseLeafNodes(
         node: AccessibilityNodeInfo,
         outList: MutableList<ExtractedNode>,
+        screenWidth: Int,
+        screenHeight: Int,
         depth: Int = 0
     ) {
         if (depth > 40 || !node.isVisibleToUser || node.isPassword) return
 
         val rawText = node.text?.toString()?.trim()
-        if (!rawText.isNullOrEmpty() && rawText.length >= 2) {
+        val isLeafOrTextNode = node.childCount == 0 || !rawText.isNullOrBlank()
+
+        if (isLeafOrTextNode && !rawText.isNullOrBlank()) {
             val rect = Rect()
             node.getBoundsInScreen(rect)
-            if (!rect.isEmpty && rect.width() > 10 && rect.height() > 10) {
+
+            // Ignore tiny, empty, or off-screen boxes
+            val isOnScreen = rect.right > 0 && rect.bottom > 0 &&
+                rect.left < screenWidth && rect.top < screenHeight
+            if (!rect.isEmpty &&
+                isOnScreen &&
+                rect.width() >= MIN_BOX_WIDTH_PX &&
+                rect.height() >= MIN_BOX_HEIGHT_PX
+            ) {
                 val stableId = "${rect.left}_${rect.top}_${rawText.hashCode()}"
                 outList.add(ExtractedNode(stableId, rawText, rect.toTextBounds()))
             }
+            // Don't recurse into children if this node already supplied the leaf text
+            if (node.childCount == 0) return
         }
 
         for (i in 0 until node.childCount) {
             val child = node.getChild(i) ?: continue
-            traverseNodeTree(child, outList, depth + 1)
-        }
-    }
-
-    private suspend fun captureAccessibilityScreenshot(): Bitmap? {
-        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) return null
-        val now = System.currentTimeMillis()
-        if (now - lastScreenshotMs < 1_100L) return null
-        lastScreenshotMs = now
-
-        return suspendCancellableCoroutine { cont ->
-            takeScreenshot(
-                Display.DEFAULT_DISPLAY,
-                screenshotExecutor,
-                object : TakeScreenshotCallback {
-                    override fun onSuccess(result: ScreenshotResult) {
-                        val buffer = result.hardwareBuffer
-                        val bitmap = try {
-                            val hw = Bitmap.wrapHardwareBuffer(buffer, result.colorSpace)
-                            val copy = hw?.copy(Bitmap.Config.ARGB_8888, false)
-                            hw?.recycle()
-                            copy
-                        } catch (_: Exception) {
-                            null
-                        } finally {
-                            buffer.close()
-                        }
-                        if (cont.isActive) cont.resume(bitmap)
-                    }
-
-                    override fun onFailure(errorCode: Int) {
-                        if (cont.isActive) cont.resume(null)
-                    }
-                }
-            )
+            traverseLeafNodes(child, outList, screenWidth, screenHeight, depth + 1)
         }
     }
 
@@ -167,6 +174,5 @@ class LiveTranslateAccessibilityService : AccessibilityService() {
     override fun onDestroy() {
         super.onDestroy()
         serviceScope.cancel()
-        screenshotExecutor.shutdown()
     }
 }
