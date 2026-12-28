@@ -16,13 +16,41 @@ import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.tasks.await
 import kotlinx.coroutines.withContext
 
+object TextNoiseFilter {
+    // Matches timestamps like "4:11 pm", "10:55", "23:45:01"
+    private val TIMESTAMP_REGEX = Regex("""^\d{1,2}:\d{2}(:\d{2})?(\s?[aApP][mM])?$""")
+    // Matches pure numbers, currency, percentages, counters, or speeds ("71%", "0.39 KB/S")
+    private val NUMERIC_ONLY_REGEX = Regex("""^[\d\s.,:/%+\-()₹$€£]+$""")
+
+    fun isTranslatable(raw: String): Boolean {
+        val text = raw.trim()
+        if (text.length < 2) return false
+        if (TIMESTAMP_REGEX.matches(text)) return false
+        if (NUMERIC_ONLY_REGEX.matches(text)) return false
+
+        val nonWhitespace = text.filter { !it.isWhitespace() }
+        if (nonWhitespace.isEmpty()) return false
+
+        val letterCount = nonWhitespace.count { it.isLetter() }
+        // Require at least 2 letters and >= 50% letter ratio to filter symbol/code noise
+        return letterCount >= 2 && (letterCount.toFloat() / nonWhitespace.length) >= 0.50f
+    }
+}
+
 interface TranslationProvider {
-    suspend fun prepare(sourceLang: String, targetLang: String)
+    suspend fun prepare(
+        sourceLang: String,
+        targetLang: String,
+        onDownloadStateChanged: (Boolean) -> Unit = {}
+    ): Boolean
+
     suspend fun translateBatch(
         texts: List<String>,
         sourceLang: String,
-        targetLang: String
+        targetLang: String,
+        onDownloadStateChanged: (Boolean) -> Unit = {}
     ): Map<String, String>
+
     fun close()
 }
 
@@ -30,48 +58,76 @@ class MlKitTranslationProvider : TranslationProvider {
     private val mutex = Mutex()
     private var activeTranslator: Translator? = null
     private var activePair: Pair<String, String>? = null
+    private var isModelReady = false
 
-    override suspend fun prepare(sourceLang: String, targetLang: String) {
-        mutex.withLock {
-            val requestedPair = sourceLang to targetLang
-            if (activePair == requestedPair && activeTranslator != null) return
+    override suspend fun prepare(
+        sourceLang: String,
+        targetLang: String,
+        onDownloadStateChanged: (Boolean) -> Unit
+    ): Boolean = mutex.withLock {
+        val requestedPair = sourceLang to targetLang
+        if (activePair == requestedPair && activeTranslator != null && isModelReady) {
+            return@withLock true
+        }
 
-            activeTranslator?.close()
-            val options = TranslatorOptions.Builder()
-                .setSourceLanguage(sourceLang)
-                .setTargetLanguage(targetLang)
-                .build()
+        activeTranslator?.close()
+        isModelReady = false
 
-            val translator = Translation.getClient(options)
+        val options = TranslatorOptions.Builder()
+            .setSourceLanguage(sourceLang)
+            .setTargetLanguage(targetLang)
+            .build()
+        val translator = Translation.getClient(options)
+
+        onDownloadStateChanged(true)
+        val success = try {
+            // Explicitly await model download (works on Wi-Fi or cellular)
             val conditions = DownloadConditions.Builder().build()
             translator.downloadModelIfNeeded(conditions).await()
+            true
+        } catch (_: Exception) {
+            translator.close()
+            false
+        } finally {
+            onDownloadStateChanged(false)
+        }
 
+        if (success) {
             activeTranslator = translator
             activePair = requestedPair
+            isModelReady = true
+        } else {
+            activeTranslator = null
+            activePair = null
         }
+        success
     }
 
     override suspend fun translateBatch(
         texts: List<String>,
         sourceLang: String,
-        targetLang: String
+        targetLang: String,
+        onDownloadStateChanged: (Boolean) -> Unit
     ): Map<String, String> = coroutineScope {
-        prepare(sourceLang, targetLang)
-        val translator = activeTranslator ?: return@coroutineScope emptyMap()
+        val ready = prepare(sourceLang, targetLang, onDownloadStateChanged)
+        val translator = activeTranslator
+        if (!ready || translator == null) return@coroutineScope emptyMap()
 
         texts.map { text ->
             async(Dispatchers.Default) {
-                val result = runCatching { translator.translate(text).await() }
-                    .getOrDefault(text)
-                text to result
+                val translated = runCatching { translator.translate(text).await() }.getOrNull()
+                text to translated
             }
-        }.awaitAll().toMap()
+        }.awaitAll()
+            .mapNotNull { (orig, tr) -> if (tr != null) orig to tr else null }
+            .toMap()
     }
 
     override fun close() {
         activeTranslator?.close()
         activeTranslator = null
         activePair = null
+        isModelReady = false
     }
 }
 
@@ -81,23 +137,23 @@ class TranslationManager(
 ) {
     private val lruCache = LruCache<String, String>(maxCacheEntries)
 
-    fun swapProvider(newProvider: TranslationProvider) {
-        provider.close()
-        provider = newProvider
-    }
-
     suspend fun translateNodes(
         nodes: List<ExtractedNode>,
         sourceLang: String,
-        targetLang: String
+        targetLang: String,
+        onDownloadStateChanged: (Boolean) -> Unit = {}
     ): List<TranslatedBlock> = withContext(Dispatchers.Default) {
         if (nodes.isEmpty() || sourceLang == targetLang) return@withContext emptyList()
+
+        // Filter out timestamps, numbers, and symbol noise before touching ML Kit
+        val validNodes = nodes.filter { TextNoiseFilter.isTranslatable(it.originalText) }
+        if (validNodes.isEmpty()) return@withContext emptyList()
 
         val resolvedMap = mutableMapOf<String, String>()
         val cacheMisses = linkedSetOf<String>()
 
-        for (node in nodes) {
-            val key = cacheKey(sourceLang, targetLang, node.originalText)
+        for (node in validNodes) {
+            val key = "$sourceLang:$targetLang:${node.originalText}"
             val cached = synchronized(lruCache) { lruCache.get(key) }
             if (cached != null) {
                 resolvedMap[node.originalText] = cached
@@ -110,18 +166,22 @@ class TranslationManager(
             val freshlyTranslated = provider.translateBatch(
                 texts = cacheMisses.toList(),
                 sourceLang = sourceLang,
-                targetLang = targetLang
+                targetLang = targetLang,
+                onDownloadStateChanged = onDownloadStateChanged
             )
             synchronized(lruCache) {
                 freshlyTranslated.forEach { (original, translated) ->
-                    lruCache.put(cacheKey(sourceLang, targetLang, original), translated)
+                    lruCache.put("$sourceLang:$targetLang:$original", translated)
                     resolvedMap[original] = translated
                 }
             }
         }
 
-        nodes.mapNotNull { node ->
+        validNodes.mapNotNull { node ->
             val translated = resolvedMap[node.originalText] ?: return@mapNotNull null
+            // Skip drawing an overlay if the translation is identical to the original text
+            if (translated.equals(node.originalText, ignoreCase = true)) return@mapNotNull null
+
             TranslatedBlock(
                 id = node.id,
                 originalText = node.originalText,
@@ -130,9 +190,6 @@ class TranslationManager(
             )
         }
     }
-
-    private fun cacheKey(source: String, target: String, text: String) =
-        "$source:$target:$text"
 
     fun clearCache() {
         synchronized(lruCache) { lruCache.evictAll() }
