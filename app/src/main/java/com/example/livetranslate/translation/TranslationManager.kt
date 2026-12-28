@@ -17,9 +17,7 @@ import kotlinx.coroutines.tasks.await
 import kotlinx.coroutines.withContext
 
 object TextNoiseFilter {
-    // Matches timestamps like "4:11 pm", "10:55", "23:45:01"
     private val TIMESTAMP_REGEX = Regex("""^\d{1,2}:\d{2}(:\d{2})?(\s?[aApP][mM])?$""")
-    // Matches pure numbers, currency, percentages, counters, or speeds ("71%", "0.39 KB/S")
     private val NUMERIC_ONLY_REGEX = Regex("""^[\d\s.,:/%+\-()₹$€£]+$""")
 
     fun isTranslatable(raw: String): Boolean {
@@ -32,7 +30,6 @@ object TextNoiseFilter {
         if (nonWhitespace.isEmpty()) return false
 
         val letterCount = nonWhitespace.count { it.isLetter() }
-        // Require at least 2 letters and >= 50% letter ratio to filter symbol/code noise
         return letterCount >= 2 && (letterCount.toFloat() / nonWhitespace.length) >= 0.50f
     }
 }
@@ -81,7 +78,6 @@ class MlKitTranslationProvider : TranslationProvider {
 
         onDownloadStateChanged(true)
         val success = try {
-            // Explicitly await model download (works on Wi-Fi or cellular)
             val conditions = DownloadConditions.Builder().build()
             translator.downloadModelIfNeeded(conditions).await()
             true
@@ -137,6 +133,11 @@ class TranslationManager(
 ) {
     private val lruCache = LruCache<String, String>(maxCacheEntries)
 
+    fun swapProvider(newProvider: TranslationProvider) {
+        provider.close()
+        provider = newProvider
+    }
+
     suspend fun translateNodes(
         nodes: List<ExtractedNode>,
         sourceLang: String,
@@ -145,7 +146,6 @@ class TranslationManager(
     ): List<TranslatedBlock> = withContext(Dispatchers.Default) {
         if (nodes.isEmpty() || sourceLang == targetLang) return@withContext emptyList()
 
-        // Filter out timestamps, numbers, and symbol noise before touching ML Kit
         val validNodes = nodes.filter { TextNoiseFilter.isTranslatable(it.originalText) }
         if (validNodes.isEmpty()) return@withContext emptyList()
 
@@ -153,7 +153,7 @@ class TranslationManager(
         val cacheMisses = linkedSetOf<String>()
 
         for (node in validNodes) {
-            val key = "$sourceLang:$targetLang:${node.originalText}"
+            val key = cacheKey(sourceLang, targetLang, node.originalText)
             val cached = synchronized(lruCache) { lruCache.get(key) }
             if (cached != null) {
                 resolvedMap[node.originalText] = cached
@@ -171,7 +171,7 @@ class TranslationManager(
             )
             synchronized(lruCache) {
                 freshlyTranslated.forEach { (original, translated) ->
-                    lruCache.put("$sourceLang:$targetLang:$original", translated)
+                    lruCache.put(cacheKey(sourceLang, targetLang, original), translated)
                     resolvedMap[original] = translated
                 }
             }
@@ -179,7 +179,6 @@ class TranslationManager(
 
         validNodes.mapNotNull { node ->
             val translated = resolvedMap[node.originalText] ?: return@mapNotNull null
-            // Skip drawing an overlay if the translation is identical to the original text
             if (translated.equals(node.originalText, ignoreCase = true)) return@mapNotNull null
 
             TranslatedBlock(
@@ -190,6 +189,9 @@ class TranslationManager(
             )
         }
     }
+
+    private fun cacheKey(source: String, target: String, text: String) =
+        "$source:$target:$text"
 
     fun clearCache() {
         synchronized(lruCache) { lruCache.evictAll() }

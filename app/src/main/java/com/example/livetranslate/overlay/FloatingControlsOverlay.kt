@@ -15,6 +15,7 @@ import androidx.compose.material.icons.filled.Pause
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.SwapHoriz
 import androidx.compose.material.icons.filled.Translate
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.Text
@@ -42,6 +43,7 @@ fun FloatingQuickSettingsBubble(
     val sourceLang by sessionController.sourceLang.collectAsState()
     val targetLang by sessionController.targetLang.collectAsState()
     val isOcrEnabled by sessionController.isOcrFallbackEnabled.collectAsState()
+    val isDownloading by sessionController.isDownloadingModel.collectAsState()
 
     var isExpanded by remember { mutableStateOf(false) }
     var activePicker by remember { mutableStateOf<String?>(null) }
@@ -132,6 +134,13 @@ fun FloatingQuickSettingsBubble(
                             }
                         }
                     )
+                    if (isOcrEnabled) {
+                        LanguageChip(
+                            label = "Scan",
+                            selected = true,
+                            onClick = { sessionController.requestOcrScan() }
+                        )
+                    }
                     IconButton(
                         onClick = onCloseOverlay,
                         modifier = Modifier.size(34.dp)
@@ -143,6 +152,25 @@ fun FloatingQuickSettingsBubble(
                         )
                     }
                 }
+            }
+        }
+
+        AnimatedVisibility(visible = isDownloading) {
+            Row(
+                modifier = Modifier.padding(top = 6.dp, start = 8.dp, end = 8.dp, bottom = 2.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                CircularProgressIndicator(
+                    modifier = Modifier.size(14.dp),
+                    strokeWidth = 2.dp,
+                    color = Color(0xFF8AB4F8)
+                )
+                Text(
+                    text = "Downloading language pack...",
+                    color = Color.White,
+                    fontSize = 11.sp
+                )
             }
         }
 

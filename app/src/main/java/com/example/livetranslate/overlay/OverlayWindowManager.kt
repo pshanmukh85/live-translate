@@ -5,8 +5,10 @@ import android.content.Intent
 import android.graphics.PixelFormat
 import android.os.Build
 import android.view.Gravity
+import android.view.View
 import android.view.WindowManager
 import androidx.compose.foundation.background
+import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.offset
@@ -35,6 +37,8 @@ import androidx.savedstate.setViewTreeSavedStateRegistryOwner
 import com.example.livetranslate.MainActivity
 import com.example.livetranslate.core.TranslatedBlock
 import com.example.livetranslate.core.TranslationSessionController
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 import kotlin.math.roundToInt
 
 class OverlayLifecycleOwner : LifecycleOwner, SavedStateRegistryOwner {
@@ -74,6 +78,10 @@ class OverlayWindowManager(
         lifecycleOwner.onCreate()
         attachTranslationCanvas()
         attachFloatingBubble(onCloseOverlay)
+    }
+
+    suspend fun setCanvasVisible(visible: Boolean) = withContext(Dispatchers.Main) {
+        canvasView?.visibility = if (visible) View.VISIBLE else View.INVISIBLE
     }
 
     fun dismiss() {
@@ -158,22 +166,35 @@ class OverlayWindowManager(
 @Composable
 private fun TranslationCanvasOverlay(blocks: List<TranslatedBlock>) {
     val density = LocalDensity.current
+    val isDarkTheme = isSystemInDarkTheme()
+    val defaultSurfaceBg = if (isDarkTheme) Color(0xFF181A1F) else Color(0xFFF5F6F8)
+    val defaultTextColor = if (isDarkTheme) Color(0xFFF8FAFC) else Color(0xFF111827)
+
+    val padX = with(density) { 4.dp.roundToPx() }
+    val padY = with(density) { 2.dp.roundToPx() }
+
     Box(modifier = Modifier.fillMaxSize()) {
         blocks.forEach { block ->
-            val widthDp = with(density) { block.bounds.width.toDp() }
-            val heightDp = with(density) { block.bounds.height.toDp() }
+            val leftPx = (block.bounds.left - padX).coerceAtLeast(0)
+            val topPx = (block.bounds.top - padY).coerceAtLeast(0)
+            val widthDp = with(density) { (block.bounds.width + padX * 2).toDp() }
+            val heightDp = with(density) { (block.bounds.height + padY * 2).toDp() }
+
+            val useDefaultTheme = block.backgroundColor == TranslatedBlock.DEFAULT_PILL_BG
+            val opaqueBg = if (useDefaultTheme) defaultSurfaceBg else Color(block.backgroundColor).copy(alpha = 1f)
+            val fgColor = if (useDefaultTheme) defaultTextColor else Color(block.textColor)
 
             Box(
                 modifier = Modifier
-                    .offset { IntOffset(block.bounds.left, block.bounds.top) }
+                    .offset { IntOffset(leftPx, topPx) }
                     .size(width = widthDp, height = heightDp)
-                    .clip(RoundedCornerShape(4.dp))
-                    .background(Color(block.backgroundColor))
-                    .padding(horizontal = 3.dp, vertical = 1.dp)
+                    .clip(RoundedCornerShape(6.dp))
+                    .background(opaqueBg)
+                    .padding(horizontal = 4.dp, vertical = 2.dp)
             ) {
                 AutoSizingOverlayText(
                     text = block.translatedText,
-                    color = Color(block.textColor),
+                    color = fgColor,
                     minFontSize = 8.sp,
                     maxFontSize = 22.sp
                 )

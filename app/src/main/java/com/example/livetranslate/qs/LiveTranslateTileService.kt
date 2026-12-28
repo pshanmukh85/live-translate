@@ -55,7 +55,6 @@ class LiveTranslateTileService : TileService() {
                     action = OverlayForegroundService.ACTION_START_OVERLAY
                 }
             )
-            sessionController.toggleActive()
         }
         syncTileUi()
     }

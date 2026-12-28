@@ -174,19 +174,27 @@ class CloudTranslationProvider(
 
     private val circuitOpenUntilMs = AtomicLong(0L)
 
-    override suspend fun prepare(sourceLang: String, targetLang: String) {
-        runCatching { fallbackProvider.prepare(sourceLang, targetLang) }
+    override suspend fun prepare(
+        sourceLang: String,
+        targetLang: String,
+        onDownloadStateChanged: (Boolean) -> Unit
+    ): Boolean {
+        runCatching { fallbackProvider.prepare(sourceLang, targetLang, onDownloadStateChanged) }
+        return true
     }
 
     override suspend fun translateBatch(
         texts: List<String>,
         sourceLang: String,
-        targetLang: String
+        targetLang: String,
+        onDownloadStateChanged: (Boolean) -> Unit
     ): Map<String, String> = withContext(Dispatchers.IO) {
         if (texts.isEmpty()) return@withContext emptyMap()
 
         if (System.currentTimeMillis() < circuitOpenUntilMs.get()) {
-            return@withContext fallbackProvider.translateBatch(texts, sourceLang, targetLang)
+            return@withContext fallbackProvider.translateBatch(
+                texts, sourceLang, targetLang, onDownloadStateChanged
+            )
         }
 
         try {
@@ -203,9 +211,9 @@ class CloudTranslationProvider(
             if (e.statusCode == 429 || e.statusCode == 456 || e.statusCode >= 500) {
                 circuitOpenUntilMs.set(System.currentTimeMillis() + circuitBreakerCooldownMs)
             }
-            fallbackProvider.translateBatch(texts, sourceLang, targetLang)
+            fallbackProvider.translateBatch(texts, sourceLang, targetLang, onDownloadStateChanged)
         } catch (_: Exception) {
-            fallbackProvider.translateBatch(texts, sourceLang, targetLang)
+            fallbackProvider.translateBatch(texts, sourceLang, targetLang, onDownloadStateChanged)
         }
     }
 

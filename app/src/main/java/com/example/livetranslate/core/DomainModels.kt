@@ -35,9 +35,13 @@ data class TranslatedBlock(
     val originalText: String,
     val translatedText: String,
     val bounds: TextBounds,
-    val backgroundColor: Int = 0xE6121212.toInt(),
+    val backgroundColor: Int = DEFAULT_PILL_BG,
     val textColor: Int = 0xFFFFFFFF.toInt()
-)
+) {
+    companion object {
+        const val DEFAULT_PILL_BG: Int = 0xE6121212.toInt()
+    }
+}
 
 data class LanguageOption(val code: String, val label: String)
 

@@ -12,11 +12,11 @@ data class SampledPillColors(
 
 object BoundingBoxColorSampler {
 
-    fun sample(screenBitmap: Bitmap, bounds: TextBounds, pillAlpha: Int = 242): SampledPillColors {
+    fun sample(screenBitmap: Bitmap, bounds: TextBounds, pillAlpha: Int = 255): SampledPillColors {
         val width = screenBitmap.width
         val height = screenBitmap.height
         if (width == 0 || height == 0) {
-            return SampledPillColors(0xE6121212.toInt(), Color.WHITE)
+            return SampledPillColors(0xFF181A1F.toInt(), Color.WHITE)
         }
 
         val margin = 3
@@ -60,7 +60,7 @@ object BoundingBoxColorSampler {
         }
 
         val dominantKey = bucketCounts.maxByOrNull { it.value }?.key
-            ?: return SampledPillColors(0xE6121212.toInt(), Color.WHITE)
+            ?: return SampledPillColors(0xFF181A1F.toInt(), Color.WHITE)
 
         val count = bucketCounts[dominantKey]!!.toInt()
         val avgR = (bucketSumR[dominantKey]!! / count).toInt()

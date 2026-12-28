@@ -1,178 +1,122 @@
-package com.example.livetranslate.extraction
+package com.example.livetranslate.core
 
-import android.accessibilityservice.AccessibilityService
-import android.graphics.Rect
-import android.view.accessibility.AccessibilityEvent
-import android.view.accessibility.AccessibilityNodeInfo
-import com.example.livetranslate.android.toTextBounds
-import com.example.livetranslate.core.BoundingBoxParagraphMerger
-import com.example.livetranslate.core.ExtractedNode
-import com.example.livetranslate.core.TranslationSessionController
-import com.example.livetranslate.translation.TranslationManager
-import dagger.hilt.android.AndroidEntryPoint
+import com.example.livetranslate.data.ProviderType
+import com.example.livetranslate.data.UserPreferencesRepository
+import com.google.mlkit.nl.translate.TranslateLanguage
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
-import kotlinx.coroutines.cancel
-import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.MutableSharedFlow
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.SharedFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asSharedFlow
+import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
 import javax.inject.Inject
+import javax.inject.Singleton
 
-@AndroidEntryPoint
-class LiveTranslateAccessibilityService : AccessibilityService() {
+@Singleton
+class TranslationSessionController @Inject constructor(
+    private val preferencesRepository: UserPreferencesRepository
+) {
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
 
-    @Inject lateinit var sessionController: TranslationSessionController
-    @Inject lateinit var translationManager: TranslationManager
+    private val _isActive = MutableStateFlow(false)
+    val isActive: StateFlow<Boolean> = _isActive.asStateFlow()
 
-    private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
-    private var debounceJob: Job? = null
+    private val _sourceLang = MutableStateFlow(TranslateLanguage.JAPANESE)
+    val sourceLang: StateFlow<String> = _sourceLang.asStateFlow()
 
-    companion object {
-        private const val SYSTEM_UI_PACKAGE = "com.android.systemui"
-        private const val MIN_BOX_WIDTH_PX = 24
-        private const val MIN_BOX_HEIGHT_PX = 18
-    }
+    private val _targetLang = MutableStateFlow(TranslateLanguage.ENGLISH)
+    val targetLang: StateFlow<String> = _targetLang.asStateFlow()
 
-    override fun onAccessibilityEvent(event: AccessibilityEvent?) {
-        if (event == null) return
-        val pkg = event.packageName?.toString() ?: return
+    private val _providerType = MutableStateFlow(ProviderType.ML_KIT)
+    val providerType: StateFlow<ProviderType> = _providerType.asStateFlow()
 
-        // Always track foreground app (ignoring SystemUI/self for foreground state)
-        if (event.eventType == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED) {
-            sessionController.updateForegroundPackage(pkg)
-        }
+    private val _bubblePosition = MutableStateFlow(40 to 300)
+    val bubblePosition: StateFlow<Pair<Int, Int>> = _bubblePosition.asStateFlow()
 
-        // CRITICAL: Never translate our own app, SystemUI (status bar/notifications), or excluded apps
-        if (pkg == applicationContext.packageName ||
-            pkg == SYSTEM_UI_PACKAGE ||
-            pkg in sessionController.excludedPackages.value
-        ) {
-            if (event.eventType == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED) {
-                debounceJob?.cancel()
-                sessionController.clearOverlays()
-            }
-            return
-        }
+    private val _excludedPackages = MutableStateFlow<Set<String>>(emptySet())
+    val excludedPackages: StateFlow<Set<String>> = _excludedPackages.asStateFlow()
 
-        if (!sessionController.isActive.value) return
+    private val _isOcrFallbackEnabled = MutableStateFlow(false)
+    val isOcrFallbackEnabled: StateFlow<Boolean> = _isOcrFallbackEnabled.asStateFlow()
 
-        // If OCR fallback mode is active, use Accessibility scroll/window events ONLY as a 650ms debounce trigger
-        if (sessionController.isOcrFallbackEnabled.value) {
-            if (event.eventType == AccessibilityEvent.TYPE_VIEW_SCROLLED ||
-                event.eventType == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED
-            ) {
-                sessionController.clearOverlays()
-                scheduleDebouncedOcrTrigger(debounceMs = 650L)
-            }
-            return
-        }
+    private val _isDownloadingModel = MutableStateFlow(false)
+    val isDownloadingModel: StateFlow<Boolean> = _isDownloadingModel.asStateFlow()
 
-        // Primary Mode: Native Accessibility extraction (WhatsApp, browsers, social apps, etc.)
-        when (event.eventType) {
-            AccessibilityEvent.TYPE_VIEW_SCROLLED,
-            AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED -> {
-                sessionController.clearOverlays()
-                scheduleAccessibilityExtraction(debounceMs = 250L)
-            }
-            AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED -> {
-                scheduleAccessibilityExtraction(debounceMs = 350L)
+    private val _currentForegroundPackage = MutableStateFlow<String?>(null)
+    val currentForegroundPackage: StateFlow<String?> = _currentForegroundPackage.asStateFlow()
+
+    private val _ocrScanRequests = MutableSharedFlow<Unit>(extraBufferCapacity = 1)
+    val ocrScanRequests: SharedFlow<Unit> = _ocrScanRequests.asSharedFlow()
+
+    private val _translatedBlocks = MutableStateFlow<List<TranslatedBlock>>(emptyList())
+    val translatedBlocks: StateFlow<List<TranslatedBlock>> = _translatedBlocks.asStateFlow()
+
+    init {
+        scope.launch {
+            preferencesRepository.userPreferencesFlow.collect { prefs ->
+                _sourceLang.value = prefs.sourceLang
+                _targetLang.value = prefs.targetLang
+                _providerType.value = prefs.providerType
+                _bubblePosition.value = prefs.bubbleX to prefs.bubbleY
+                _excludedPackages.value = prefs.excludedPackages
             }
         }
     }
 
-    private fun scheduleDebouncedOcrTrigger(debounceMs: Long) {
-        debounceJob?.cancel()
-        debounceJob = serviceScope.launch {
-            delay(debounceMs)
-            sessionController.requestOcrScan()
-        }
+    fun toggleActive() {
+        val next = !_isActive.value
+        _isActive.value = next
+        if (!next) clearOverlays()
     }
 
-    private fun scheduleAccessibilityExtraction(debounceMs: Long) {
-        debounceJob?.cancel()
-        debounceJob = serviceScope.launch {
-            delay(debounceMs)
-            val root = rootInActiveWindow ?: return@launch
-
-            // Double-check root window package before traversing
-            val rootPkg = root.packageName?.toString()
-            if (rootPkg == applicationContext.packageName ||
-                rootPkg == SYSTEM_UI_PACKAGE ||
-                rootPkg in sessionController.excludedPackages.value
-            ) {
-                return@launch
-            }
-
-            val screenWidth = resources.displayMetrics.widthPixels
-            val screenHeight = resources.displayMetrics.heightPixels
-            val extracted = mutableListOf<ExtractedNode>()
-
-            try {
-                traverseLeafNodes(root, extracted, screenWidth, screenHeight)
-            } finally {
-                @Suppress("DEPRECATION")
-                root.recycle()
-            }
-
-            if (extracted.isEmpty()) return@launch
-
-            val mergedNodes = BoundingBoxParagraphMerger.merge(extracted)
-            val translated = translationManager.translateNodes(
-                nodes = mergedNodes,
-                sourceLang = sessionController.sourceLang.value,
-                targetLang = sessionController.targetLang.value,
-                onDownloadStateChanged = { sessionController.setDownloadingModel(it) }
-            )
-
-            sessionController.updateTranslatedBlocks(translated)
-        }
+    fun setLanguages(source: String, target: String) {
+        _sourceLang.value = source
+        _targetLang.value = target
+        clearOverlays()
+        scope.launch { preferencesRepository.saveLanguages(source, target) }
     }
 
-    private fun traverseLeafNodes(
-        node: AccessibilityNodeInfo,
-        outList: MutableList<ExtractedNode>,
-        screenWidth: Int,
-        screenHeight: Int,
-        depth: Int = 0
-    ) {
-        if (depth > 40 || !node.isVisibleToUser || node.isPassword) return
+    fun swapLanguages() = setLanguages(_targetLang.value, _sourceLang.value)
 
-        val rawText = node.text?.toString()?.trim()
-        val isLeafOrTextNode = node.childCount == 0 || !rawText.isNullOrBlank()
-
-        if (isLeafOrTextNode && !rawText.isNullOrBlank()) {
-            val rect = Rect()
-            node.getBoundsInScreen(rect)
-
-            // Ignore tiny, empty, or off-screen boxes
-            val isOnScreen = rect.right > 0 && rect.bottom > 0 &&
-                rect.left < screenWidth && rect.top < screenHeight
-            if (!rect.isEmpty &&
-                isOnScreen &&
-                rect.width() >= MIN_BOX_WIDTH_PX &&
-                rect.height() >= MIN_BOX_HEIGHT_PX
-            ) {
-                val stableId = "${rect.left}_${rect.top}_${rawText.hashCode()}"
-                outList.add(ExtractedNode(stableId, rawText, rect.toTextBounds()))
-            }
-            // Don't recurse into children if this node already supplied the leaf text
-            if (node.childCount == 0) return
-        }
-
-        for (i in 0 until node.childCount) {
-            val child = node.getChild(i) ?: continue
-            traverseLeafNodes(child, outList, screenWidth, screenHeight, depth + 1)
-        }
+    fun setProviderType(type: ProviderType) {
+        _providerType.value = type
+        clearOverlays()
+        scope.launch { preferencesRepository.saveProviderType(type) }
     }
 
-    override fun onInterrupt() {
-        debounceJob?.cancel()
-        sessionController.clearOverlays()
+    fun saveBubblePosition(x: Int, y: Int) {
+        _bubblePosition.value = x to y
+        scope.launch { preferencesRepository.saveBubblePosition(x, y) }
     }
 
-    override fun onDestroy() {
-        super.onDestroy()
-        serviceScope.cancel()
+    fun setOcrFallback(enabled: Boolean) {
+        _isOcrFallbackEnabled.value = enabled
+        clearOverlays()
+    }
+
+    fun setDownloadingModel(downloading: Boolean) {
+        _isDownloadingModel.value = downloading
+    }
+
+    fun updateForegroundPackage(packageName: String?) {
+        _currentForegroundPackage.value = packageName
+    }
+
+    fun requestOcrScan() {
+        _ocrScanRequests.tryEmit(Unit)
+    }
+
+    fun clearOverlays() {
+        _translatedBlocks.value = emptyList()
+    }
+
+    fun updateTranslatedBlocks(blocks: List<TranslatedBlock>) {
+        if (_isActive.value) {
+            _translatedBlocks.value = blocks
+        }
     }
 }

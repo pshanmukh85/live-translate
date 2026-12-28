@@ -38,12 +38,10 @@ class LiveTranslateAccessibilityService : AccessibilityService() {
         if (event == null) return
         val pkg = event.packageName?.toString() ?: return
 
-        // Always track foreground app (ignoring SystemUI/self for foreground state)
         if (event.eventType == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED) {
             sessionController.updateForegroundPackage(pkg)
         }
 
-        // CRITICAL: Never translate our own app, SystemUI (status bar/notifications), or excluded apps
         if (pkg == applicationContext.packageName ||
             pkg == SYSTEM_UI_PACKAGE ||
             pkg in sessionController.excludedPackages.value
@@ -57,7 +55,6 @@ class LiveTranslateAccessibilityService : AccessibilityService() {
 
         if (!sessionController.isActive.value) return
 
-        // If OCR fallback mode is active, use Accessibility scroll/window events ONLY as a 650ms debounce trigger
         if (sessionController.isOcrFallbackEnabled.value) {
             if (event.eventType == AccessibilityEvent.TYPE_VIEW_SCROLLED ||
                 event.eventType == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED
@@ -68,7 +65,6 @@ class LiveTranslateAccessibilityService : AccessibilityService() {
             return
         }
 
-        // Primary Mode: Native Accessibility extraction (WhatsApp, browsers, social apps, etc.)
         when (event.eventType) {
             AccessibilityEvent.TYPE_VIEW_SCROLLED,
             AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED -> {
@@ -95,7 +91,6 @@ class LiveTranslateAccessibilityService : AccessibilityService() {
             delay(debounceMs)
             val root = rootInActiveWindow ?: return@launch
 
-            // Double-check root window package before traversing
             val rootPkg = root.packageName?.toString()
             if (rootPkg == applicationContext.packageName ||
                 rootPkg == SYSTEM_UI_PACKAGE ||
@@ -145,7 +140,6 @@ class LiveTranslateAccessibilityService : AccessibilityService() {
             val rect = Rect()
             node.getBoundsInScreen(rect)
 
-            // Ignore tiny, empty, or off-screen boxes
             val isOnScreen = rect.right > 0 && rect.bottom > 0 &&
                 rect.left < screenWidth && rect.top < screenHeight
             if (!rect.isEmpty &&
@@ -156,7 +150,6 @@ class LiveTranslateAccessibilityService : AccessibilityService() {
                 val stableId = "${rect.left}_${rect.top}_${rawText.hashCode()}"
                 outList.add(ExtractedNode(stableId, rawText, rect.toTextBounds()))
             }
-            // Don't recurse into children if this node already supplied the leaf text
             if (node.childCount == 0) return
         }
 

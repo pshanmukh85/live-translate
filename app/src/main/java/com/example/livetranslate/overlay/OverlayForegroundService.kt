@@ -21,6 +21,11 @@ import com.example.livetranslate.ocr.ScreenOcrFallbackManager
 import com.example.livetranslate.qs.LiveTranslateTileService
 import com.example.livetranslate.translation.TranslationManager
 import dagger.hilt.android.AndroidEntryPoint
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.launch
 import javax.inject.Inject
 
 @AndroidEntryPoint
@@ -42,6 +47,7 @@ class OverlayForegroundService : Service() {
     @Inject lateinit var translationManager: TranslationManager
     @Inject lateinit var overlayWindowManager: OverlayWindowManager
 
+    private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
     private lateinit var ocrFallbackManager: ScreenOcrFallbackManager
     private var isOverlayShown = false
     private var wasActiveBeforeScreenOff = false
@@ -70,16 +76,24 @@ class OverlayForegroundService : Service() {
 
         ocrFallbackManager = ScreenOcrFallbackManager(
             context = this,
+            setOverlayVisible = { visible -> overlayWindowManager.setCanvasVisible(visible) },
             onNodesExtracted = { nodes, bitmap ->
-                if (!sessionController.isActive.value) return@ScreenOcrFallbackManager
+                val fgPkg = sessionController.currentForegroundPackage.value
+                if (!sessionController.isActive.value ||
+                    fgPkg == applicationContext.packageName ||
+                    fgPkg == "com.android.systemui"
+                ) {
+                    return@ScreenOcrFallbackManager
+                }
                 val merged = BoundingBoxParagraphMerger.merge(nodes)
                 val translated = translationManager.translateNodes(
                     nodes = merged,
                     sourceLang = sessionController.sourceLang.value,
-                    targetLang = sessionController.targetLang.value
+                    targetLang = sessionController.targetLang.value,
+                    onDownloadStateChanged = { sessionController.setDownloadingModel(it) }
                 )
                 val enriched = translated.map { block ->
-                    val colors = BoundingBoxColorSampler.sample(bitmap, block.bounds)
+                    val colors = BoundingBoxColorSampler.sample(bitmap, block.bounds, pillAlpha = 255)
                     block.copy(
                         backgroundColor = colors.backgroundColor,
                         textColor = colors.textColor
@@ -92,6 +106,14 @@ class OverlayForegroundService : Service() {
                 updateNotification("Live Translate Active (Accessibility)")
             }
         )
+
+        serviceScope.launch {
+            sessionController.ocrScanRequests.collect {
+                if (sessionController.isActive.value && sessionController.isOcrFallbackEnabled.value) {
+                    ocrFallbackManager.triggerCleanScan()
+                }
+            }
+        }
 
         val filter = IntentFilter().apply {
             addAction(Intent.ACTION_SCREEN_OFF)
@@ -127,6 +149,8 @@ class OverlayForegroundService : Service() {
             ACTION_START_OVERLAY, null -> {
                 startTypedForeground("Live Translate Active (Accessibility)", includeMediaProjection = false)
                 ensureOverlayVisible()
+                sessionController.setOcrFallback(false)
+                if (!sessionController.isActive.value) sessionController.toggleActive()
                 LiveTranslateTileService.requestTileUpdate(this)
             }
         }
@@ -200,6 +224,7 @@ class OverlayForegroundService : Service() {
     override fun onDestroy() {
         runCatching { unregisterReceiver(screenStateReceiver) }
         ocrFallbackManager.destroy()
+        serviceScope.cancel()
         if (isOverlayShown) {
             overlayWindowManager.dismiss()
             isOverlayShown = false

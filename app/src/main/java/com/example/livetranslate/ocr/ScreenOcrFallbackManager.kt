@@ -87,7 +87,6 @@ class ScreenOcrFallbackManager(
                 val image = reader.acquireLatestImage() ?: return@setOnImageAvailableListener
                 val deferred = pendingFrameDeferred
                 if (deferred == null || deferred.isCompleted) {
-                    // Do NOT run continuous OCR: drop unrequested frames immediately
                     image.close()
                     return@setOnImageAvailableListener
                 }
@@ -115,27 +114,20 @@ class ScreenOcrFallbackManager(
         )
     }
 
-    /**
-     * Captures ONE clean frame by temporarily hiding the overlay canvas, waiting ~70ms
-     * for the next display frame, capturing, and immediately restoring visibility.
-     */
     fun triggerCleanScan() {
         if (mediaProjection == null || !isScanning.compareAndSet(false, true)) return
 
         scope.launch {
             var cleanBitmap: Bitmap? = null
             try {
-                // 1. Hide overlay canvas so MediaProjection captures clean underlying app pixels
                 setOverlayVisible(false)
                 delay(70L)
 
-                // 2. Arm a single-frame capture with a safety timeout
                 val frameRequest = CompletableDeferred<Bitmap?>()
                 pendingFrameDeferred = frameRequest
                 cleanBitmap = withTimeoutOrNull(450L) { frameRequest.await() }
                 pendingFrameDeferred = null
             } finally {
-                // 3. Always restore overlay visibility immediately after capture
                 setOverlayVisible(true)
             }
 
