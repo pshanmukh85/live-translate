@@ -47,6 +47,9 @@ class ScreenOcrFallbackManager(
 
     private val isScanning = AtomicBoolean(false)
     @Volatile private var pendingFrameDeferred: CompletableDeferred<Bitmap?>? = null
+    @Volatile private var latestBitmap: Bitmap? = null
+    private val bitmapLock = Any()
+
     private var captureWidth = 0
     private var captureHeight = 0
 
@@ -85,20 +88,25 @@ class ScreenOcrFallbackManager(
         imageReader = ImageReader.newInstance(captureWidth, captureHeight, PixelFormat.RGBA_8888, 2).apply {
             setOnImageAvailableListener({ reader ->
                 val image = reader.acquireLatestImage() ?: return@setOnImageAvailableListener
-                val deferred = pendingFrameDeferred
-                if (deferred == null || deferred.isCompleted) {
-                    image.close()
-                    return@setOnImageAvailableListener
-                }
-                val bitmap = try {
+                val bmp = try {
                     imageToBitmap(image, captureWidth, captureHeight)
                 } catch (_: Exception) {
                     null
                 } finally {
                     image.close()
                 }
-                pendingFrameDeferred = null
-                deferred.complete(bitmap)
+                if (bmp != null) {
+                    synchronized(bitmapLock) {
+                        latestBitmap?.recycle()
+                        latestBitmap = bmp
+                    }
+                    pendingFrameDeferred?.let { deferred ->
+                        if (!deferred.isCompleted) {
+                            pendingFrameDeferred = null
+                            deferred.complete(bmp.copy(Bitmap.Config.ARGB_8888, false))
+                        }
+                    }
+                }
             }, handler)
         }
 
@@ -120,12 +128,18 @@ class ScreenOcrFallbackManager(
         scope.launch {
             var cleanBitmap: Bitmap? = null
             try {
-                setOverlayVisible(false)
-                delay(70L)
-
+                // Arm capture BEFORE hiding the overlay so we catch the clean redraw frame
                 val frameRequest = CompletableDeferred<Bitmap?>()
                 pendingFrameDeferred = frameRequest
-                cleanBitmap = withTimeoutOrNull(450L) { frameRequest.await() }
+
+                setOverlayVisible(false)
+                delay(80L)
+
+                // Wait briefly for a fresh frame; fall back to cached frame on static screens
+                cleanBitmap = withTimeoutOrNull(250L) { frameRequest.await() }
+                    ?: synchronized(bitmapLock) {
+                        latestBitmap?.takeIf { !it.isRecycled }?.copy(Bitmap.Config.ARGB_8888, false)
+                    }
                 pendingFrameDeferred = null
             } finally {
                 setOverlayVisible(true)
@@ -182,6 +196,10 @@ class ScreenOcrFallbackManager(
     fun stop() {
         pendingFrameDeferred?.cancel()
         pendingFrameDeferred = null
+        synchronized(bitmapLock) {
+            latestBitmap?.recycle()
+            latestBitmap = null
+        }
         virtualDisplay?.release()
         virtualDisplay = null
         imageReader?.close()

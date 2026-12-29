@@ -25,6 +25,7 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import javax.inject.Inject
 
@@ -78,13 +79,7 @@ class OverlayForegroundService : Service() {
             context = this,
             setOverlayVisible = { visible -> overlayWindowManager.setCanvasVisible(visible) },
             onNodesExtracted = { nodes, bitmap ->
-                val fgPkg = sessionController.currentForegroundPackage.value
-                if (!sessionController.isActive.value ||
-                    fgPkg == applicationContext.packageName ||
-                    fgPkg == "com.android.systemui"
-                ) {
-                    return@ScreenOcrFallbackManager
-                }
+                if (!sessionController.isActive.value) return@ScreenOcrFallbackManager
                 val merged = BoundingBoxParagraphMerger.merge(nodes)
                 val translated = translationManager.translateNodes(
                     nodes = merged,
@@ -144,6 +139,12 @@ class OverlayForegroundService : Service() {
                     if (!sessionController.isActive.value) sessionController.toggleActive()
                     ocrFallbackManager.start(resultCode, data)
                     LiveTranslateTileService.requestTileUpdate(this)
+
+                    // Trigger an initial scan shortly after MediaProjection starts
+                    serviceScope.launch {
+                        delay(300L)
+                        ocrFallbackManager.triggerCleanScan()
+                    }
                 }
             }
             ACTION_START_OVERLAY, null -> {
