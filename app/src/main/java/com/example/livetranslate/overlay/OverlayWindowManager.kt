@@ -170,8 +170,8 @@ private fun TranslationCanvasOverlay(blocks: List<TranslatedBlock>) {
     val defaultSurfaceBg = if (isDarkTheme) Color(0xFF181A1F) else Color(0xFFF5F6F8)
     val defaultTextColor = if (isDarkTheme) Color(0xFFF8FAFC) else Color(0xFF111827)
 
-    val padX = with(density) { 4.dp.roundToPx() }
-    val padY = with(density) { 2.dp.roundToPx() }
+    val padX = with(density) { 6.dp.roundToPx() }
+    val padY = with(density) { 4.dp.roundToPx() }
 
     Box(modifier = Modifier.fillMaxSize()) {
         blocks.forEach { block ->

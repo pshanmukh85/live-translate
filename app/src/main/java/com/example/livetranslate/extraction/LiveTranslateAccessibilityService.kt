@@ -27,6 +27,7 @@ class LiveTranslateAccessibilityService : AccessibilityService() {
 
     private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
     private var debounceJob: Job? = null
+    private var lastContentPackage: String? = null
 
     companion object {
         private const val SYSTEM_UI_PACKAGE = "com.android.systemui"
@@ -38,37 +39,60 @@ class LiveTranslateAccessibilityService : AccessibilityService() {
         if (event == null) return
         val pkg = event.packageName?.toString() ?: return
 
-        if (event.eventType == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED) {
-            sessionController.updateForegroundPackage(pkg)
-        }
-
-        if (pkg == applicationContext.packageName ||
-            pkg == SYSTEM_UI_PACKAGE ||
-            pkg in sessionController.excludedPackages.value
-        ) {
-            if (event.eventType == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED) {
+        // CRITICAL FIX:
+        // Our own floating overlay & SystemUI (status bar, screen recorder, notifications)
+        // constantly emit TYPE_WINDOW_STATE_CHANGED. Ignoring them WITHOUT calling clearOverlays()
+        // prevents translated text from disappearing after 0.5 seconds.
+        if (pkg == SYSTEM_UI_PACKAGE) return
+        if (pkg == applicationContext.packageName) {
+            val className = event.className?.toString() ?: ""
+            // Only clear overlays if the user explicitly opened MainActivity
+            if (event.eventType == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED &&
+                className.contains("MainActivity")
+            ) {
                 debounceJob?.cancel()
                 sessionController.clearOverlays()
             }
             return
         }
 
-        if (!sessionController.isActive.value) return
-
-        if (sessionController.isOcrFallbackEnabled.value) {
-            if (event.eventType == AccessibilityEvent.TYPE_VIEW_SCROLLED ||
-                event.eventType == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED
-            ) {
+        // Excluded apps: clear overlays and skip
+        if (pkg in sessionController.excludedPackages.value) {
+            if (event.eventType == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED) {
+                debounceJob?.cancel()
                 sessionController.clearOverlays()
-                scheduleDebouncedOcrTrigger(debounceMs = 650L)
+                lastContentPackage = pkg
             }
             return
         }
 
-        when (event.eventType) {
-            AccessibilityEvent.TYPE_VIEW_SCROLLED,
-            AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED -> {
+        val appSwitched = event.eventType == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED &&
+            pkg != lastContentPackage
+        if (event.eventType == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED) {
+            lastContentPackage = pkg
+            sessionController.updateForegroundPackage(pkg)
+        }
+
+        if (!sessionController.isActive.value) return
+
+        // OCR Mode: keep scanned translations pinned on screen until the user genuinely scrolls
+        // or switches to a different app. Do NOT clear on minor window animations/popups.
+        if (sessionController.isOcrFallbackEnabled.value) {
+            if (event.eventType == AccessibilityEvent.TYPE_VIEW_SCROLLED || appSwitched) {
                 sessionController.clearOverlays()
+                scheduleDebouncedOcrTrigger(debounceMs = 700L)
+            }
+            return
+        }
+
+        // Primary Mode: Native Accessibility extraction
+        when (event.eventType) {
+            AccessibilityEvent.TYPE_VIEW_SCROLLED -> {
+                sessionController.clearOverlays()
+                scheduleAccessibilityExtraction(debounceMs = 250L)
+            }
+            AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED -> {
+                if (appSwitched) sessionController.clearOverlays()
                 scheduleAccessibilityExtraction(debounceMs = 250L)
             }
             AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED -> {
