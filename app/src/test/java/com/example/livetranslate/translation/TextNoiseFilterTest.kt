@@ -19,7 +19,7 @@ class TextNoiseFilterTest {
     @Test
     fun `allows normal translatable sentences and CJK text`() {
         assertTrue(TextNoiseFilter.isTranslatable("Voice call"))
-        assertTrue(TextNoiseFilter.isTranslatable("Gold Coins Credited"))
+        assertTrue(TextNoiseFilter.isTranslatable("웹툰 인기순"))
         assertTrue(TextNoiseFilter.isTranslatable("リアルタイム翻訳"))
     }
 }

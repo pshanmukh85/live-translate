@@ -30,7 +30,7 @@ object TextNoiseFilter {
         if (nonWhitespace.isEmpty()) return false
 
         val letterCount = nonWhitespace.count { it.isLetter() }
-        return letterCount >= 2 && (letterCount.toFloat() / nonWhitespace.length) >= 0.50f
+        return letterCount >= 2 && (letterCount.toFloat() / nonWhitespace.length) >= 0.45f
     }
 }
 

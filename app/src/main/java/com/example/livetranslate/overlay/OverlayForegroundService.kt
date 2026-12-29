@@ -78,6 +78,7 @@ class OverlayForegroundService : Service() {
         ocrFallbackManager = ScreenOcrFallbackManager(
             context = this,
             setOverlayVisible = { visible -> overlayWindowManager.setCanvasVisible(visible) },
+            onStatusUpdate = { msg -> sessionController.setStatus(msg) },
             onNodesExtracted = { nodes, bitmap ->
                 if (!sessionController.isActive.value) return@ScreenOcrFallbackManager
                 val merged = BoundingBoxParagraphMerger.merge(nodes)
@@ -95,6 +96,17 @@ class OverlayForegroundService : Service() {
                     )
                 }
                 sessionController.updateTranslatedBlocks(enriched)
+                if (enriched.isEmpty()) {
+                    sessionController.setStatus("0 blocks translated (check language pack)")
+                } else {
+                    sessionController.setStatus("Translated ${enriched.size} blocks")
+                    serviceScope.launch {
+                        delay(2_000L)
+                        if (sessionController.statusMessage.value == "Translated ${enriched.size} blocks") {
+                            sessionController.setStatus(null)
+                        }
+                    }
+                }
             },
             onSessionStopped = {
                 sessionController.setOcrFallback(false)
@@ -105,7 +117,7 @@ class OverlayForegroundService : Service() {
         serviceScope.launch {
             sessionController.ocrScanRequests.collect {
                 if (sessionController.isActive.value && sessionController.isOcrFallbackEnabled.value) {
-                    ocrFallbackManager.triggerCleanScan()
+                    ocrFallbackManager.triggerCleanScan(sessionController.sourceLang.value)
                 }
             }
         }
@@ -140,10 +152,9 @@ class OverlayForegroundService : Service() {
                     ocrFallbackManager.start(resultCode, data)
                     LiveTranslateTileService.requestTileUpdate(this)
 
-                    // Trigger an initial scan shortly after MediaProjection starts
                     serviceScope.launch {
                         delay(300L)
-                        ocrFallbackManager.triggerCleanScan()
+                        ocrFallbackManager.triggerCleanScan(sessionController.sourceLang.value)
                     }
                 }
             }
@@ -232,6 +243,7 @@ class OverlayForegroundService : Service() {
         }
         if (sessionController.isActive.value) sessionController.toggleActive()
         sessionController.clearOverlays()
+        sessionController.setStatus(null)
         LiveTranslateTileService.requestTileUpdate(this)
         super.onDestroy()
     }

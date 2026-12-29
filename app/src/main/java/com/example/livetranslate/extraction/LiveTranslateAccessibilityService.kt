@@ -121,6 +121,7 @@ class LiveTranslateAccessibilityService : AccessibilityService() {
             )
 
             sessionController.updateTranslatedBlocks(translated)
+            sessionController.setStatus(if (translated.isNotEmpty()) null else "No translatable text")
         }
     }
 

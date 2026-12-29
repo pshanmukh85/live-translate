@@ -17,8 +17,14 @@ import android.util.DisplayMetrics
 import android.view.WindowManager
 import com.example.livetranslate.android.toTextBounds
 import com.example.livetranslate.core.ExtractedNode
+import com.google.mlkit.nl.translate.TranslateLanguage
 import com.google.mlkit.vision.common.InputImage
 import com.google.mlkit.vision.text.TextRecognition
+import com.google.mlkit.vision.text.TextRecognizer
+import com.google.mlkit.vision.text.chinese.ChineseTextRecognizerOptions
+import com.google.mlkit.vision.text.devanagari.DevanagariTextRecognizerOptions
+import com.google.mlkit.vision.text.japanese.JapaneseTextRecognizerOptions
+import com.google.mlkit.vision.text.korean.KoreanTextRecognizerOptions
 import com.google.mlkit.vision.text.latin.TextRecognizerOptions
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
@@ -34,11 +40,18 @@ import java.util.concurrent.atomic.AtomicBoolean
 class ScreenOcrFallbackManager(
     private val context: Context,
     private val setOverlayVisible: suspend (Boolean) -> Unit,
+    private val onStatusUpdate: (String?) -> Unit,
     private val onNodesExtracted: suspend (List<ExtractedNode>, Bitmap) -> Unit,
     private val onSessionStopped: () -> Unit
 ) {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
-    private val textRecognizer = TextRecognition.getClient(TextRecognizerOptions.DEFAULT_OPTIONS)
+
+    // Lazily create script-specific ML Kit recognizers so Korean/Japanese/Chinese/Hindi all work
+    private val latinRecognizer by lazy { TextRecognition.getClient(TextRecognizerOptions.DEFAULT_OPTIONS) }
+    private val koreanRecognizer by lazy { TextRecognition.getClient(KoreanTextRecognizerOptions.Builder().build()) }
+    private val japaneseRecognizer by lazy { TextRecognition.getClient(JapaneseTextRecognizerOptions.Builder().build()) }
+    private val chineseRecognizer by lazy { TextRecognition.getClient(ChineseTextRecognizerOptions.Builder().build()) }
+    private val devanagariRecognizer by lazy { TextRecognition.getClient(DevanagariTextRecognizerOptions.Builder().build()) }
 
     private var mediaProjection: MediaProjection? = null
     private var virtualDisplay: VirtualDisplay? = null
@@ -52,6 +65,14 @@ class ScreenOcrFallbackManager(
 
     private var captureWidth = 0
     private var captureHeight = 0
+
+    private fun recognizerFor(sourceLang: String): TextRecognizer = when (sourceLang) {
+        TranslateLanguage.KOREAN -> koreanRecognizer
+        TranslateLanguage.JAPANESE -> japaneseRecognizer
+        TranslateLanguage.CHINESE -> chineseRecognizer
+        TranslateLanguage.HINDI -> devanagariRecognizer
+        else -> latinRecognizer
+    }
 
     fun start(resultCode: Int, data: Intent) {
         stop()
@@ -122,20 +143,23 @@ class ScreenOcrFallbackManager(
         )
     }
 
-    fun triggerCleanScan() {
-        if (mediaProjection == null || !isScanning.compareAndSet(false, true)) return
+    fun triggerCleanScan(sourceLang: String) {
+        if (mediaProjection == null) {
+            onStatusUpdate("OCR not started — tap OCR")
+            return
+        }
+        if (!isScanning.compareAndSet(false, true)) return
 
         scope.launch {
+            onStatusUpdate("Scanning ${sourceLang.uppercase()}...")
             var cleanBitmap: Bitmap? = null
             try {
-                // Arm capture BEFORE hiding the overlay so we catch the clean redraw frame
                 val frameRequest = CompletableDeferred<Bitmap?>()
                 pendingFrameDeferred = frameRequest
 
                 setOverlayVisible(false)
                 delay(80L)
 
-                // Wait briefly for a fresh frame; fall back to cached frame on static screens
                 cleanBitmap = withTimeoutOrNull(250L) { frameRequest.await() }
                     ?: synchronized(bitmapLock) {
                         latestBitmap?.takeIf { !it.isRecycled }?.copy(Bitmap.Config.ARGB_8888, false)
@@ -146,9 +170,13 @@ class ScreenOcrFallbackManager(
             }
 
             try {
-                val bitmap = cleanBitmap ?: return@launch
+                val bitmap = cleanBitmap
+                if (bitmap == null) {
+                    onStatusUpdate("No frame captured — scroll slightly & tap Scan")
+                    return@launch
+                }
                 val inputImage = InputImage.fromBitmap(bitmap, 0)
-                val visionText = textRecognizer.process(inputImage).await()
+                val visionText = recognizerFor(sourceLang).process(inputImage).await()
 
                 val nodes = visionText.textBlocks.flatMap { block ->
                     block.lines.mapNotNull { line ->
@@ -162,7 +190,14 @@ class ScreenOcrFallbackManager(
                         )
                     }
                 }
-                onNodesExtracted(nodes, bitmap)
+                if (nodes.isEmpty()) {
+                    onStatusUpdate("No ${sourceLang.uppercase()} text found")
+                } else {
+                    onStatusUpdate("Translating ${nodes.size} lines...")
+                    onNodesExtracted(nodes, bitmap)
+                }
+            } catch (e: Exception) {
+                onStatusUpdate("OCR error: ${e.localizedMessage ?: "unknown"}")
             } finally {
                 cleanBitmap?.recycle()
                 isScanning.set(false)
@@ -212,7 +247,11 @@ class ScreenOcrFallbackManager(
 
     fun destroy() {
         stop()
-        textRecognizer.close()
+        runCatching { latinRecognizer.close() }
+        runCatching { koreanRecognizer.close() }
+        runCatching { japaneseRecognizer.close() }
+        runCatching { chineseRecognizer.close() }
+        runCatching { devanagariRecognizer.close() }
         scope.cancel()
     }
 }

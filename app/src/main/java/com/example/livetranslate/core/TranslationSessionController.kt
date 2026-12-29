@@ -25,7 +25,7 @@ class TranslationSessionController @Inject constructor(
     private val _isActive = MutableStateFlow(false)
     val isActive: StateFlow<Boolean> = _isActive.asStateFlow()
 
-    private val _sourceLang = MutableStateFlow(TranslateLanguage.JAPANESE)
+    private val _sourceLang = MutableStateFlow(TranslateLanguage.KOREAN)
     val sourceLang: StateFlow<String> = _sourceLang.asStateFlow()
 
     private val _targetLang = MutableStateFlow(TranslateLanguage.ENGLISH)
@@ -45,6 +45,9 @@ class TranslationSessionController @Inject constructor(
 
     private val _isDownloadingModel = MutableStateFlow(false)
     val isDownloadingModel: StateFlow<Boolean> = _isDownloadingModel.asStateFlow()
+
+    private val _statusMessage = MutableStateFlow<String?>(null)
+    val statusMessage: StateFlow<String?> = _statusMessage.asStateFlow()
 
     private val _currentForegroundPackage = MutableStateFlow<String?>(null)
     val currentForegroundPackage: StateFlow<String?> = _currentForegroundPackage.asStateFlow()
@@ -70,7 +73,10 @@ class TranslationSessionController @Inject constructor(
     fun toggleActive() {
         val next = !_isActive.value
         _isActive.value = next
-        if (!next) clearOverlays()
+        if (!next) {
+            clearOverlays()
+            setStatus(null)
+        }
     }
 
     fun setLanguages(source: String, target: String) {
@@ -96,10 +102,18 @@ class TranslationSessionController @Inject constructor(
     fun setOcrFallback(enabled: Boolean) {
         _isOcrFallbackEnabled.value = enabled
         clearOverlays()
+        setStatus(if (enabled) "OCR ready — tap Scan" else null)
     }
 
     fun setDownloadingModel(downloading: Boolean) {
         _isDownloadingModel.value = downloading
+        if (downloading) {
+            setStatus("Downloading ${_sourceLang.value.uppercase()}→${_targetLang.value.uppercase()} pack...")
+        }
+    }
+
+    fun setStatus(message: String?) {
+        _statusMessage.value = message
     }
 
     fun updateForegroundPackage(packageName: String?) {

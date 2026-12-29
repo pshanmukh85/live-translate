@@ -44,6 +44,7 @@ fun FloatingQuickSettingsBubble(
     val targetLang by sessionController.targetLang.collectAsState()
     val isOcrEnabled by sessionController.isOcrFallbackEnabled.collectAsState()
     val isDownloading by sessionController.isDownloadingModel.collectAsState()
+    val statusMessage by sessionController.statusMessage.collectAsState()
 
     var isExpanded by remember { mutableStateOf(false) }
     var activePicker by remember { mutableStateOf<String?>(null) }
@@ -155,20 +156,22 @@ fun FloatingQuickSettingsBubble(
             }
         }
 
-        AnimatedVisibility(visible = isDownloading) {
+        AnimatedVisibility(visible = isDownloading || !statusMessage.isNullOrBlank()) {
             Row(
                 modifier = Modifier.padding(top = 6.dp, start = 8.dp, end = 8.dp, bottom = 2.dp),
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(8.dp)
             ) {
-                CircularProgressIndicator(
-                    modifier = Modifier.size(14.dp),
-                    strokeWidth = 2.dp,
-                    color = Color(0xFF8AB4F8)
-                )
+                if (isDownloading) {
+                    CircularProgressIndicator(
+                        modifier = Modifier.size(14.dp),
+                        strokeWidth = 2.dp,
+                        color = Color(0xFF8AB4F8)
+                    )
+                }
                 Text(
-                    text = "Downloading language pack...",
-                    color = Color.White,
+                    text = statusMessage ?: "Downloading language pack...",
+                    color = Color(0xFFE2E8F0),
                     fontSize = 11.sp
                 )
             }

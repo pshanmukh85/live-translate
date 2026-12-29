@@ -22,7 +22,7 @@ enum class ProviderType {
 }
 
 data class UserPreferences(
-    val sourceLang: String = TranslateLanguage.JAPANESE,
+    val sourceLang: String = TranslateLanguage.KOREAN,
     val targetLang: String = TranslateLanguage.ENGLISH,
     val providerType: ProviderType = ProviderType.ML_KIT,
     val bubbleX: Int = 40,
@@ -53,7 +53,7 @@ class UserPreferencesRepository @Inject constructor(
                 .getOrDefault(ProviderType.ML_KIT)
 
             UserPreferences(
-                sourceLang = prefs[Keys.SOURCE_LANG] ?: TranslateLanguage.JAPANESE,
+                sourceLang = prefs[Keys.SOURCE_LANG] ?: TranslateLanguage.KOREAN,
                 targetLang = prefs[Keys.TARGET_LANG] ?: TranslateLanguage.ENGLISH,
                 providerType = provider,
                 bubbleX = prefs[Keys.BUBBLE_X] ?: 40,
